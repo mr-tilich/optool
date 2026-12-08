@@ -1,0 +1,403 @@
+from __future__ import annotations
+
+import csv
+import io
+import os
+from contextlib import asynccontextmanager
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from pydantic import BaseModel
+
+from .database import DEFAULT_SEED_FILE, db_session, get_db_path, init_db
+from .excel_parser import parse_excel_workbook
+from .updater import APP_VERSION, GITHUB_REPO, check_for_update, download_manager
+from .queries import (
+    FilterParams,
+    get_all_filtered_records,
+    get_chipsets,
+    get_dashboard,
+    get_dealer_detail,
+    get_dealers,
+    get_filter_options,
+    get_imports,
+    get_model_detail,
+    get_models,
+    get_records,
+    get_workbench,
+    import_parsed_rows,
+)
+
+
+def _seed_if_empty() -> None:
+    if os.environ.get("ASUS_OP_SKIP_SEED") == "1":
+        return
+    seed_path = Path(os.environ.get("ASUS_OP_SEED_FILE", str(DEFAULT_SEED_FILE)))
+    with db_session() as conn:
+        count = conn.execute("SELECT COUNT(*) FROM sales_records").fetchone()[0]
+        if count == 0 and seed_path.exists():
+            parsed = parse_excel_workbook(seed_path)
+            if parsed.rows:
+                import_parsed_rows(conn, seed_path.name, parsed, mode="replace")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_db()
+    _seed_if_empty()
+    yield
+
+
+app = FastAPI(
+    title="ASUS OP System Sales Analytics API",
+    version=APP_VERSION,
+    lifespan=lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://localhost:1420",
+        "http://127.0.0.1:1420",
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _split_csv(val: str | None) -> list[str]:
+    if not val:
+        return []
+    return [part.strip() for part in val.split(",") if part.strip()]
+
+
+def parse_filters(
+    q: str = Query(default="", description="Global search text"),
+    dealer_q: str = Query(default="", description="Partial dealer name search"),
+    model_q: str = Query(default="", description="Partial model name search"),
+    chipset_q: str = Query(default="", description="Partial chipset/GPU search"),
+    weeks: str = Query(default="", description="Comma-separated weeks"),
+    months: str = Query(default="", description="Comma-separated months"),
+    disties: str = Query(default="", description="Comma-separated distributors"),
+    categories: str = Query(default="", description="Comma-separated product categories"),
+    chipsets: str = Query(default="", description="Comma-separated chipsets"),
+    chip_brands: str = Query(default="", description="Comma-separated chip brands"),
+    dealer: str = Query(default="", description="Exact dealer name filter"),
+    model: str = Query(default="", description="Exact model name filter"),
+    date_from: str = Query(default="", description="Start invoice date YYYY-MM-DD"),
+    date_to: str = Query(default="", description="End invoice date YYYY-MM-DD"),
+) -> FilterParams:
+    return FilterParams(
+        q=q,
+        dealer_q=dealer_q,
+        model_q=model_q,
+        chipset_q=chipset_q,
+        weeks=_split_csv(weeks),
+        months=_split_csv(months),
+        disties=_split_csv(disties),
+        categories=_split_csv(categories),
+        chipsets=_split_csv(chipsets),
+        chip_brands=_split_csv(chip_brands),
+        dealer=dealer,
+        model=model,
+        date_from=date_from,
+        date_to=date_to,
+    )
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    with db_session() as conn:
+        row_count = conn.execute("SELECT COUNT(*) FROM sales_records").fetchone()[0]
+        last_import = conn.execute("SELECT * FROM imports ORDER BY id DESC LIMIT 1").fetchone()
+    return {
+        "status": "ok",
+        "version": APP_VERSION,
+        "db_path": str(get_db_path()),
+        "row_count": row_count,
+        "last_import": dict(last_import) if last_import else None,
+    }
+
+
+@app.get("/api/version")
+def api_version() -> dict[str, Any]:
+    return {
+        "version": APP_VERSION,
+        "repo": GITHUB_REPO,
+        "db_path": str(get_db_path()),
+    }
+
+
+@app.get("/api/update/check")
+def api_update_check() -> dict[str, Any]:
+    try:
+        return check_for_update()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+class UpdateDownloadRequest(BaseModel):
+    download_url: str
+    asset_name: str = "ASUS-OP-System-Setup.exe"
+
+
+@app.post("/api/update/download")
+def api_update_download(body: UpdateDownloadRequest) -> dict[str, Any]:
+    try:
+        return download_manager.start_download(body.download_url, body.asset_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/update/status")
+def api_update_status() -> dict[str, Any]:
+    return download_manager.get_status()
+
+
+@app.post("/api/update/install")
+def api_update_install() -> dict[str, Any]:
+    try:
+        return download_manager.launch_installer()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/filters")
+def api_filters() -> dict[str, Any]:
+    with db_session() as conn:
+        return get_filter_options(conn)
+
+
+@app.get("/api/dashboard")
+def api_dashboard(filters: FilterParams = Depends(parse_filters)) -> dict[str, Any]:
+    with db_session() as conn:
+        return get_dashboard(conn, filters)
+
+
+@app.get("/api/dealers")
+def api_dealers(
+    filters: FilterParams = Depends(parse_filters),
+    sort_by: str = Query(default="revenue"),
+    sort_dir: str = Query(default="desc"),
+) -> dict[str, Any]:
+    with db_session() as conn:
+        return get_dealers(conn, filters, sort_by=sort_by, sort_dir=sort_dir)
+
+
+@app.get("/api/dealers/{dealer_name:path}")
+def api_dealer_detail(
+    dealer_name: str,
+    filters: FilterParams = Depends(parse_filters),
+) -> dict[str, Any]:
+    with db_session() as conn:
+        return get_dealer_detail(conn, dealer_name, filters)
+
+
+@app.get("/api/models")
+def api_models(
+    filters: FilterParams = Depends(parse_filters),
+    sort_by: str = Query(default="revenue"),
+    sort_dir: str = Query(default="desc"),
+) -> dict[str, Any]:
+    with db_session() as conn:
+        return get_models(conn, filters, sort_by=sort_by, sort_dir=sort_dir)
+
+
+@app.get("/api/models/{model_name:path}")
+def api_model_detail(
+    model_name: str,
+    filters: FilterParams = Depends(parse_filters),
+) -> dict[str, Any]:
+    with db_session() as conn:
+        return get_model_detail(conn, model_name, filters)
+
+
+@app.get("/api/chipsets")
+def api_chipsets(filters: FilterParams = Depends(parse_filters)) -> dict[str, Any]:
+    with db_session() as conn:
+        return get_chipsets(conn, filters)
+
+
+@app.get("/api/workbench")
+def api_workbench(
+    filters: FilterParams = Depends(parse_filters),
+    group_by: str = Query(default="raw", pattern="^(raw|dealer|model|dealer_model|weekly)$"),
+) -> dict[str, Any]:
+    with db_session() as conn:
+        return get_workbench(conn, filters, group_by=group_by)
+
+
+@app.get("/api/records")
+def api_records(
+    filters: FilterParams = Depends(parse_filters),
+    sort_by: str = Query(default="invoice_date"),
+    sort_dir: str = Query(default="desc"),
+    limit: int = Query(default=50, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    with db_session() as conn:
+        return get_records(
+            conn,
+            filters,
+            sort_by=sort_by,
+            sort_dir=sort_dir,
+            limit=limit,
+            offset=offset,
+        )
+
+
+@app.get("/api/imports")
+def api_imports() -> dict[str, Any]:
+    with db_session() as conn:
+        return {"items": get_imports(conn)}
+
+
+@app.post("/api/import")
+async def api_import(
+    file: UploadFile = File(...),
+    mode: str = Form(default="replace"),
+    sheet_name: str = Form(default="All Disti"),
+) -> dict[str, Any]:
+    if mode not in ("replace", "append"):
+        raise HTTPException(status_code=400, detail="Mode must be 'replace' or 'append'.")
+
+    filename = file.filename or "upload.xlsx"
+    if not filename.lower().endswith((".xlsx", ".xlsm")):
+        raise HTTPException(status_code=400, detail="Please upload an Excel .xlsx file.")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    try:
+        parsed = parse_excel_workbook(content, preferred_sheet=sheet_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Failed to read Excel workbook: {exc}",
+        ) from exc
+
+    if not parsed.rows:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No valid sales rows found in sheet '{parsed.sheet_name}'.",
+        )
+
+    with db_session() as conn:
+        result = import_parsed_rows(conn, filename, parsed, mode=mode)
+
+    return result
+
+
+EXPORT_COLUMNS = [
+    ("week", "Week"),
+    ("disty", "Disty"),
+    ("month", "Month"),
+    ("invoice_date", "Invoice Date"),
+    ("invoice_no", "Invoice No."),
+    ("dealer_name", "Dealer"),
+    ("model_name", "Model"),
+    ("category", "Category"),
+    ("quantity", "Quantity"),
+    ("unit_price", "Unit Price"),
+    ("revenue", "Revenue"),
+    ("chipset", "Chipset"),
+    ("chip_brand", "Chip Brand"),
+]
+
+
+@app.get("/api/export/csv")
+def api_export_csv(filters: FilterParams = Depends(parse_filters)) -> StreamingResponse:
+    with db_session() as conn:
+        rows = get_all_filtered_records(conn, filters)
+
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([label for _, label in EXPORT_COLUMNS])
+    for r in rows:
+        writer.writerow([r[key] for key, _ in EXPORT_COLUMNS])
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    filename = f"asus_sales_export_{stamp}.csv"
+    return StreamingResponse(
+        iter([buf.getvalue().encode("utf-8-sig")]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.get("/api/export/xlsx")
+def api_export_xlsx(filters: FilterParams = Depends(parse_filters)) -> StreamingResponse:
+    with db_session() as conn:
+        rows = get_all_filtered_records(conn, filters)
+        dealers = get_dealers(conn, filters)["items"]
+
+    wb = Workbook()
+
+    # Sheet 1: Filtered Transactions
+    ws = wb.active
+    ws.title = "Filtered Sales"
+    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True, size=10)
+
+    ws.append([label for _, label in EXPORT_COLUMNS])
+    for col_idx in range(1, len(EXPORT_COLUMNS) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    for r in rows:
+        ws.append([r[key] for key, _ in EXPORT_COLUMNS])
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+
+    # Sheet 2: Dealer Summary
+    ws_d = wb.create_sheet(title="Dealer Summary")
+    d_headers = ["Rank", "Dealer", "Revenue ($)", "Units", "Share (%)", "Top Category", "ECI ($)", "IT ($)", "Active Weeks"]
+    ws_d.append(d_headers)
+    for col_idx in range(1, len(d_headers) + 1):
+        cell = ws_d.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    for d in dealers:
+        ws_d.append([
+            d["rank"],
+            d["dealer_name"],
+            d["revenue"],
+            d["quantity"],
+            d["share_pct"],
+            d["top_category"],
+            d["eci_revenue"],
+            d["it_revenue"],
+            d["active_weeks"],
+        ])
+    ws_d.freeze_panes = "A2"
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    filename = f"asus_sales_export_{stamp}.xlsx"
+    return StreamingResponse(
+        out,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
