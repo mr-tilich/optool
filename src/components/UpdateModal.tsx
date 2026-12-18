@@ -135,7 +135,7 @@ export function UpdateModal({
             <div>
               <h2 className="text-sm font-bold text-slate-900">Software Update</h2>
               <p className="text-[11px] text-slate-500">
-                Installed version: <strong className="text-slate-700">v{info?.current_version ?? '0.0.1'}</strong>
+                Installed version: <strong className="text-slate-700">v{info?.current_version ?? '0.0.2'}</strong>
               </p>
             </div>
           </div>
@@ -214,7 +214,7 @@ export function UpdateModal({
               <div>
                 <p className="font-semibold">You&apos;re up to date!</p>
                 <p className="text-[11px] text-emerald-700 mt-0.5">
-                  ASUS OP System v{info?.current_version ?? '0.0.1'} is the latest version.
+                  ASUS OP System v{info?.current_version ?? '0.0.2'} is the latest version.
                 </p>
               </div>
             </div>

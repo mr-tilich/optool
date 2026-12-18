@@ -1,9 +1,9 @@
 {
   "name": "asus-op-system",
   "private": true,
-  "version": "0.0.1",
+  "version": "0.0.2",
   "type": "module",
-  "description": "ASUS OP System — Weekly Distributor Sales Analytics (Tauri + React + Python/SQLite)",
+  "description": "ASUS OP System \u2014 Weekly Distributor Sales Analytics (Tauri + React + Python/SQLite)",
   "scripts": {
     "dev:frontend": "vite",
     "dev:backend": "backend\\.venv\\Scripts\\python.exe backend\\run.py",

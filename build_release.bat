@@ -17,7 +17,7 @@ if not "%~1"=="" (
     set "NEW_VER=%~1"
     set "NEW_VER=!NEW_VER:v=!"
     echo [1/4] Updating version to !NEW_VER! across project files...
-    "%VENV_PY%" -c "import json, re, pathlib; v = '!NEW_VER!'; r = pathlib.Path(r'%ROOT_DIR%'); p = r/'package.json'; d = json.loads(p.read_text(encoding='utf-8')); d['version'] = v; p.write_text(json.dumps(d, indent=2)+'\n', encoding='utf-8'); t = r/'src-tauri'/'tauri.conf.json'; td = json.loads(t.read_text(encoding='utf-8')); td['version'] = v; td['app']['windows'][0]['title'] = f'ASUS OP System v{v}'; t.write_text(json.dumps(td, indent=2)+'\n', encoding='utf-8'); c = r/'src-tauri'/'Cargo.toml'; c.write_text(re.sub(r'(?m)^version\s*=\s*\"[^\"]+\"', f'version = \"{v}\"', c.read_text(encoding='utf-8'), count=1), encoding='utf-8'); u = r/'backend'/'app'/'updater.py'; u.write_text(re.sub(r'(?m)^APP_VERSION\s*=\s*\"[^\"]+\"', f'APP_VERSION = \"{v}\"', u.read_text(encoding='utf-8'), count=1), encoding='utf-8'); print('Version set to', v)"
+    "%VENV_PY%" "%ROOT_DIR%scripts\bump_version.py" "!NEW_VER!"
     if errorlevel 1 exit /b 1
 )
 

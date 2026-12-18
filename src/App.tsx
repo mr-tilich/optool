@@ -12,6 +12,7 @@ import { DashboardView } from './components/DashboardView';
 import { DealerDrawer, ModelDrawer } from './components/DetailDrawers';
 import { ImportModal } from './components/ImportModal';
 import { MultiSelect } from './components/MultiSelect';
+import { TamView } from './components/TamView';
 import { UpdateModal, type UpdateCheckInfo } from './components/UpdateModal';
 import { WorkbenchGrid } from './components/WorkbenchGrid';
 import { api } from './lib/api';
@@ -31,7 +32,8 @@ type WorkspaceMode =
   | 'model_summary'
   | 'chipsets'
   | 'executive'
-  | 'weekly';
+  | 'weekly'
+  | 'tam';
 
 export default function App() {
   const [mode, setMode] = useState<WorkspaceMode>('analyze');
@@ -48,7 +50,7 @@ export default function App() {
 
   const [importOpen, setImportOpen] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
-  const [appVersion, setAppVersion] = useState('0.0.1');
+  const [appVersion, setAppVersion] = useState('0.0.2');
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -135,7 +137,7 @@ export default function App() {
 
   // Load Workbench table data for grid modes
   useEffect(() => {
-    if (mode === 'executive' || mode === 'chipsets') return;
+    if (mode === 'executive' || mode === 'chipsets' || mode === 'tam') return;
     let cancelled = false;
     setLoading(true);
     api
@@ -187,6 +189,12 @@ export default function App() {
 
   const handleModeSwitch = (next: WorkspaceMode) => {
     setMode(next);
+    if (next !== 'tam' && filters.categories.some((c) => c.toUpperCase() === 'ALL')) {
+      setFilters((f) => ({
+        ...f,
+        categories: f.categories.filter((c) => c.toUpperCase() !== 'ALL'),
+      }));
+    }
     if (next === 'dealer_matrix') {
       setSumByDealer(true);
       setSumByModel(false);
@@ -203,7 +211,9 @@ export default function App() {
     setFilters({ ...EMPTY_FILTERS });
     setSumByDealer(false);
     setSumByModel(false);
-    setMode('analyze');
+    if (mode !== 'tam') {
+      setMode('analyze');
+    }
     setResetSignal((s) => s + 1);
   };
 
@@ -305,6 +315,13 @@ export default function App() {
               </button>
               <button
                 type="button"
+                onClick={() => handleModeSwitch('tam')}
+                className={ribbonButtonClass(mode === 'tam')}
+              >
+                Weekly TAM
+              </button>
+              <button
+                type="button"
                 onClick={handleRefresh}
                 className={ribbonButtonClass(false)}
               >
@@ -358,7 +375,11 @@ export default function App() {
 
               <MultiSelect
                 label="Category"
-                options={filterOptions?.categories ?? []}
+                options={
+                  mode === 'tam'
+                    ? ['ALL', ...(filterOptions?.categories ?? []).filter((c) => c.toUpperCase() !== 'ALL')]
+                    : (filterOptions?.categories ?? [])
+                }
                 selected={filters.categories}
                 onChange={(categories) => setFilters((f) => ({ ...f, categories }))}
                 searchable
@@ -432,7 +453,11 @@ export default function App() {
               <div className="h-4 w-px bg-slate-200 hidden sm:block" />
 
               <a
-                href={api.exportUrl('xlsx', debouncedFilters)}
+                href={
+                  mode === 'tam'
+                    ? api.exportTamUrl('xlsx', debouncedFilters)
+                    : api.exportUrl('xlsx', debouncedFilters)
+                }
                 download
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-1.5 font-medium text-slate-800 hover:bg-slate-50 transition"
               >
@@ -441,7 +466,11 @@ export default function App() {
               </a>
 
               <a
-                href={api.exportUrl('csv', debouncedFilters)}
+                href={
+                  mode === 'tam'
+                    ? api.exportTamUrl('csv', debouncedFilters)
+                    : api.exportUrl('csv', debouncedFilters)
+                }
                 download
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563eb] px-3.5 py-1.5 font-semibold text-white shadow-2xs hover:bg-blue-700 transition"
               >
@@ -523,6 +552,13 @@ export default function App() {
               }}
             />
           </div>
+        ) : mode === 'tam' ? (
+          <TamView
+            filters={debouncedFilters}
+            filterOptions={filterOptions}
+            refreshKey={refreshKey}
+            onDataChanged={handleRefresh}
+          />
         ) : (
           <WorkbenchGrid
             data={workbenchData}

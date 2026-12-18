@@ -20,6 +20,7 @@ from .excel_parser import parse_excel_workbook
 from .updater import APP_VERSION, GITHUB_REPO, check_for_update, download_manager
 from .queries import (
     FilterParams,
+    delete_tam_entry,
     get_all_filtered_records,
     get_chipsets,
     get_dashboard,
@@ -30,8 +31,10 @@ from .queries import (
     get_model_detail,
     get_models,
     get_records,
+    get_tam_analysis,
     get_workbench,
     import_parsed_rows,
+    upsert_tam_entries,
 )
 
 
@@ -91,6 +94,7 @@ def parse_filters(
     weeks: str = Query(default="", description="Comma-separated weeks"),
     months: str = Query(default="", description="Comma-separated months"),
     disties: str = Query(default="", description="Comma-separated distributors"),
+    distys: str = Query(default="", description="Alias for comma-separated distributors"),
     categories: str = Query(default="", description="Comma-separated product categories"),
     chipsets: str = Query(default="", description="Comma-separated chipsets"),
     chip_brands: str = Query(default="", description="Comma-separated chip brands"),
@@ -99,6 +103,7 @@ def parse_filters(
     date_from: str = Query(default="", description="Start invoice date YYYY-MM-DD"),
     date_to: str = Query(default="", description="End invoice date YYYY-MM-DD"),
 ) -> FilterParams:
+    merged_disties = list(dict.fromkeys([*_split_csv(disties), *_split_csv(distys)]))
     return FilterParams(
         q=q,
         dealer_q=dealer_q,
@@ -106,7 +111,7 @@ def parse_filters(
         chipset_q=chipset_q,
         weeks=_split_csv(weeks),
         months=_split_csv(months),
-        disties=_split_csv(disties),
+        disties=merged_disties,
         categories=_split_csv(categories),
         chipsets=_split_csv(chipsets),
         chip_brands=_split_csv(chip_brands),
@@ -237,6 +242,147 @@ def api_workbench(
 ) -> dict[str, Any]:
     with db_session() as conn:
         return get_workbench(conn, filters, group_by=group_by)
+
+
+class TamEntryInput(BaseModel):
+    week: str
+    month: str = ""
+    category: str = "ALL"
+    tam_qty: float
+    notes: str = ""
+
+
+class TamBatchInput(BaseModel):
+    items: list[TamEntryInput]
+
+
+@app.get("/api/tam")
+def api_get_tam(filters: FilterParams = Depends(parse_filters)) -> dict[str, Any]:
+    with db_session() as conn:
+        return get_tam_analysis(conn, filters)
+
+
+@app.post("/api/tam")
+def api_upsert_tam(payload: TamEntryInput | TamBatchInput) -> dict[str, Any]:
+    entries = (
+        [item.model_dump() for item in payload.items]
+        if isinstance(payload, TamBatchInput)
+        else [payload.model_dump()]
+    )
+    if not entries:
+        raise HTTPException(status_code=400, detail="At least one TAM entry is required.")
+    try:
+        with db_session() as conn:
+            saved = upsert_tam_entries(conn, entries)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"saved": saved, "count": len(saved)}
+
+
+@app.delete("/api/tam/{tam_id}")
+def api_delete_tam(tam_id: int) -> dict[str, Any]:
+    with db_session() as conn:
+        deleted = delete_tam_entry(conn, tam_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"TAM entry {tam_id} not found.")
+    return {"deleted": True, "id": tam_id}
+
+
+TAM_EXPORT_COLUMNS = [
+    ("week", "Week"),
+    ("month", "Month"),
+    ("category", "Category"),
+    ("tam_qty", "Weekly TAM"),
+    ("asus_qty", "ASUS Qty"),
+    ("market_share_pct", "Market Share (%)"),
+    ("gap", "Gap (TAM - ASUS)"),
+    ("asus_revenue", "ASUS Revenue ($)"),
+    ("notes", "Notes"),
+]
+
+
+@app.get("/api/tam/export")
+def api_export_tam(
+    filters: FilterParams = Depends(parse_filters),
+    format: str = Query(default="xlsx", pattern="^(csv|xlsx)$"),
+) -> StreamingResponse:
+    with db_session() as conn:
+        data = get_tam_analysis(conn, filters)
+
+    items = data["items"]
+    totals = data["totals"]
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+
+    if format == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([label for _, label in TAM_EXPORT_COLUMNS])
+        writer.writerow([
+            f"TOTAL ({totals['row_count']})",
+            "",
+            "",
+            totals["total_tam"],
+            totals["asus_qty"],
+            totals["market_share_pct"],
+            totals["gap"],
+            totals["asus_revenue"],
+            "",
+        ])
+        for r in items:
+            writer.writerow([r[key] for key, _ in TAM_EXPORT_COLUMNS])
+        filename = f"asus_weekly_tam_{stamp}.csv"
+        return StreamingResponse(
+            iter([buf.getvalue().encode("utf-8-sig")]),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Weekly TAM Analysis"
+    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    header_font = Font(color="FFFFFF", bold=True, size=10)
+    total_fill = PatternFill(start_color="EAF2FF", end_color="EAF2FF", fill_type="solid")
+    total_font = Font(color="1D4ED8", bold=True, size=10)
+
+    ws.append([label for _, label in TAM_EXPORT_COLUMNS])
+    for col_idx in range(1, len(TAM_EXPORT_COLUMNS) + 1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+
+    ws.append([
+        f"TOTAL ({totals['row_count']})",
+        "",
+        "",
+        totals["total_tam"],
+        totals["asus_qty"],
+        totals["market_share_pct"],
+        totals["gap"],
+        totals["asus_revenue"],
+        "",
+    ])
+    for col_idx in range(1, len(TAM_EXPORT_COLUMNS) + 1):
+        cell = ws.cell(row=2, column=col_idx)
+        cell.fill = total_fill
+        cell.font = total_font
+
+    for r in items:
+        ws.append([r[key] for key, _ in TAM_EXPORT_COLUMNS])
+
+    ws.freeze_panes = "A3"
+    ws.auto_filter.ref = ws.dimensions
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    filename = f"asus_weekly_tam_{stamp}.xlsx"
+    return StreamingResponse(
+        out,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/api/records")

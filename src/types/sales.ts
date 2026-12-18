@@ -392,3 +392,39 @@ export interface WorkbenchResponse {
   totals: WorkbenchTotals;
   items: WorkbenchRow[];
 }
+
+export interface TamItem {
+  id: number;
+  week: string;
+  month: string;
+  category: string;
+  tam_qty: number;
+  asus_qty: number;
+  asus_revenue: number;
+  market_share_pct: number;
+  gap: number;
+  notes: string;
+  updated_at: string;
+}
+
+export interface TamTotals {
+  row_count: number;
+  total_tam: number;
+  asus_qty: number;
+  asus_revenue: number;
+  market_share_pct: number;
+  gap: number;
+}
+
+export interface TamResponse {
+  totals: TamTotals;
+  items: TamItem[];
+}
+
+export interface TamEntryInput {
+  week: string;
+  month: string;
+  category: string;
+  tam_qty: number;
+  notes: string;
+}

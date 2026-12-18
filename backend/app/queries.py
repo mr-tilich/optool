@@ -4,7 +4,7 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
 
-from .excel_parser import ParseResult
+from .excel_parser import ParseResult, _parse_month_num, _parse_week_num
 
 
 @dataclass
@@ -183,13 +183,29 @@ def get_filter_options(conn: sqlite3.Connection) -> dict[str, Any]:
     weeks = [
         r[0]
         for r in conn.execute(
-            "SELECT DISTINCT week FROM sales_records WHERE week != '' ORDER BY week_num ASC, week ASC"
+            """
+            SELECT week FROM (
+                SELECT week, week_num FROM sales_records WHERE week != ''
+                UNION
+                SELECT week, week_num FROM weekly_tam WHERE week != ''
+            )
+            GROUP BY week
+            ORDER BY MIN(week_num) ASC, week ASC
+            """
         ).fetchall()
     ]
     months = [
         r[0]
         for r in conn.execute(
-            "SELECT DISTINCT month FROM sales_records WHERE month != '' ORDER BY month_num ASC, month ASC"
+            """
+            SELECT month FROM (
+                SELECT month, month_num FROM sales_records WHERE month != ''
+                UNION
+                SELECT month, month_num FROM weekly_tam WHERE month != ''
+            )
+            GROUP BY month
+            ORDER BY MIN(month_num) ASC, month ASC
+            """
         ).fetchall()
     ]
     disties = [
@@ -204,6 +220,15 @@ def get_filter_options(conn: sqlite3.Connection) -> dict[str, Any]:
             "SELECT category FROM sales_records WHERE category != '' GROUP BY category ORDER BY SUM(revenue) DESC, category ASC"
         ).fetchall()
     ]
+    tam_extra_cats = [
+        r[0]
+        for r in conn.execute(
+            "SELECT DISTINCT category FROM weekly_tam WHERE category != '' AND UPPER(category) != 'ALL' ORDER BY category ASC"
+        ).fetchall()
+    ]
+    for cat in tam_extra_cats:
+        if cat not in categories:
+            categories.append(cat)
     chipsets = [
         r[0]
         for r in conn.execute(
@@ -1246,3 +1271,222 @@ def get_workbench(
 
     base_totals["row_count"] = len(items)
     return {"group_by": group_by, "weeks": weeks, "totals": base_totals, "items": items}
+
+
+def _normalize_tam_week(week: str) -> str:
+    w = (week or "").strip()
+    if len(w) >= 2 and w[0].lower() == "w" and w[1:].isdigit():
+        return f"W{int(w[1:]):02d}"
+    return w
+
+
+def _normalize_tam_category(category: str | None) -> str:
+    cat = (category or "").strip()
+    if not cat or cat.upper() == "ALL":
+        return "ALL"
+    return cat
+
+
+def upsert_tam_entries(
+    conn: sqlite3.Connection,
+    entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    saved: list[dict[str, Any]] = []
+    for raw in entries:
+        week = _normalize_tam_week(str(raw.get("week") or ""))
+        if not week:
+            raise ValueError("Week is required for each TAM entry.")
+        category = _normalize_tam_category(raw.get("category"))
+        month = str(raw.get("month") or "").strip()
+        if not month:
+            row_m = conn.execute(
+                "SELECT month FROM sales_records WHERE week = ? AND month != '' LIMIT 1",
+                (week,),
+            ).fetchone()
+            month = row_m[0] if row_m else ""
+        tam_qty = float(raw.get("tam_qty") if raw.get("tam_qty") is not None else 0)
+        if tam_qty < 0:
+            raise ValueError("TAM quantity must be 0 or greater.")
+        notes = str(raw.get("notes") or "").strip()
+        week_num = _parse_week_num(week)
+        month_num = _parse_month_num(month)
+
+        conn.execute(
+            """
+            INSERT INTO weekly_tam (
+                week, week_num, month, month_num, category, tam_qty, notes, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(week, category) DO UPDATE SET
+                week_num = excluded.week_num,
+                month = excluded.month,
+                month_num = excluded.month_num,
+                tam_qty = excluded.tam_qty,
+                notes = excluded.notes,
+                updated_at = datetime('now')
+            """,
+            (week, week_num, month, month_num, category, round(tam_qty, 2), notes),
+        )
+        row = conn.execute(
+            "SELECT * FROM weekly_tam WHERE week = ? AND category = ?",
+            (week, category),
+        ).fetchone()
+        if row:
+            saved.append(dict(row))
+    return saved
+
+
+def delete_tam_entry(conn: sqlite3.Connection, tam_id: int) -> bool:
+    cur = conn.execute("DELETE FROM weekly_tam WHERE id = ?", (tam_id,))
+    return cur.rowcount > 0
+
+
+def get_tam_analysis(
+    conn: sqlite3.Connection,
+    filters: FilterParams,
+) -> dict[str, Any]:
+    tam_clauses: list[str] = []
+    tam_params: list[Any] = []
+
+    if filters.weeks:
+        clean = [w.strip() for w in filters.weeks if w and w.strip()]
+        if clean:
+            ph = ",".join("?" for _ in clean)
+            tam_clauses.append(f"week IN ({ph})")
+            tam_params.extend(clean)
+
+    if filters.months:
+        clean = [m.strip() for m in filters.months if m and m.strip()]
+        if clean:
+            ph = ",".join("?" for _ in clean)
+            tam_clauses.append(f"month IN ({ph})")
+            tam_params.extend(clean)
+
+    if filters.categories:
+        clean = [c.strip() for c in filters.categories if c and c.strip()]
+        if clean:
+            ph = ",".join("?" for _ in clean)
+            tam_clauses.append(f"category IN ({ph})")
+            tam_params.extend(clean)
+
+    q = (filters.q or "").strip()
+    if q:
+        like = f"%{q}%"
+        tam_clauses.append(
+            "(week LIKE ? OR month LIKE ? OR category LIKE ? OR notes LIKE ?)"
+        )
+        tam_params.extend([like, like, like, like])
+
+    tam_where = f"WHERE {' AND '.join(tam_clauses)}" if tam_clauses else ""
+
+    tam_rows = conn.execute(
+        f"""
+        SELECT id, week, week_num, month, month_num, category, tam_qty, notes, updated_at
+        FROM weekly_tam
+        {tam_where}
+        ORDER BY week_num ASC, week ASC,
+                 CASE WHEN UPPER(category) = 'ALL' THEN 0 ELSE 1 END ASC,
+                 category ASC
+        """,
+        tam_params,
+    ).fetchall()
+
+    # Build filtered sales slice (applying disty, dealer/model/chipset, date filters)
+    sales_filters = FilterParams(
+        q="",
+        dealer_q=filters.dealer_q,
+        model_q=filters.model_q,
+        chipset_q=filters.chipset_q,
+        weeks=filters.weeks,
+        months=filters.months,
+        disties=filters.disties,
+        categories=[],  # match per TAM row category (or ALL)
+        chipsets=filters.chipsets,
+        chip_brands=filters.chip_brands,
+        dealer=filters.dealer,
+        model=filters.model,
+        date_from=filters.date_from,
+        date_to=filters.date_to,
+    )
+    sales_where, sales_params = _build_where(sales_filters)
+
+    sales_by_week_cat: dict[tuple[str, str], tuple[float, float]] = {}
+    sales_by_week_all: dict[str, tuple[float, float]] = {}
+
+    for sr in conn.execute(
+        f"""
+        SELECT
+            week,
+            category,
+            COALESCE(SUM(quantity), 0) AS qty,
+            COALESCE(SUM(revenue), 0) AS rev
+        FROM sales_records
+        {sales_where}
+        GROUP BY week, category
+        """,
+        sales_params,
+    ).fetchall():
+        w = sr["week"]
+        cat = sr["category"]
+        qty = float(sr["qty"] or 0)
+        rev = float(sr["rev"] or 0)
+        sales_by_week_cat[(w, cat)] = (qty, rev)
+        prev_q, prev_r = sales_by_week_all.get(w, (0.0, 0.0))
+        sales_by_week_all[w] = (prev_q + qty, prev_r + rev)
+
+    items: list[dict[str, Any]] = []
+    total_tam = 0.0
+    total_asus_qty = 0.0
+    total_asus_rev = 0.0
+
+    for tr in tam_rows:
+        week = tr["week"]
+        cat = tr["category"]
+        tam_qty = round(float(tr["tam_qty"] or 0), 2)
+        if cat.upper() == "ALL":
+            a_qty, a_rev = sales_by_week_all.get(week, (0.0, 0.0))
+        else:
+            a_qty, a_rev = sales_by_week_cat.get((week, cat), (0.0, 0.0))
+
+        a_qty = round(a_qty, 2)
+        a_rev = round(a_rev, 2)
+        share_pct = round((a_qty / tam_qty) * 100, 1) if tam_qty > 0 else 0.0
+        gap = round(tam_qty - a_qty, 2)
+
+        total_tam += tam_qty
+        total_asus_qty += a_qty
+        total_asus_rev += a_rev
+
+        items.append(
+            {
+                "id": tr["id"],
+                "week": week,
+                "month": tr["month"],
+                "category": cat,
+                "tam_qty": tam_qty,
+                "asus_qty": a_qty,
+                "asus_revenue": a_rev,
+                "market_share_pct": share_pct,
+                "gap": gap,
+                "notes": tr["notes"],
+                "updated_at": tr["updated_at"],
+            }
+        )
+
+    total_tam = round(total_tam, 2)
+    total_asus_qty = round(total_asus_qty, 2)
+    total_asus_rev = round(total_asus_rev, 2)
+    total_share = round((total_asus_qty / total_tam) * 100, 1) if total_tam > 0 else 0.0
+    total_gap = round(total_tam - total_asus_qty, 2)
+
+    return {
+        "totals": {
+            "row_count": len(items),
+            "total_tam": total_tam,
+            "asus_qty": total_asus_qty,
+            "asus_revenue": total_asus_rev,
+            "market_share_pct": total_share,
+            "gap": total_gap,
+        },
+        "items": items,
+    }

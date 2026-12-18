@@ -107,6 +107,23 @@ CREATE INDEX IF NOT EXISTS idx_sales_model ON sales_records(model_name);
 CREATE INDEX IF NOT EXISTS idx_sales_chipset ON sales_records(chipset);
 CREATE INDEX IF NOT EXISTS idx_sales_invoice_date ON sales_records(invoice_date);
 CREATE INDEX IF NOT EXISTS idx_sales_invoice_no ON sales_records(invoice_no);
+
+CREATE TABLE IF NOT EXISTS weekly_tam (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    week TEXT NOT NULL,
+    week_num INTEGER NOT NULL DEFAULT 999,
+    month TEXT NOT NULL DEFAULT '',
+    month_num INTEGER NOT NULL DEFAULT 99,
+    category TEXT NOT NULL DEFAULT 'ALL',
+    tam_qty REAL NOT NULL DEFAULT 0,
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(week, category)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tam_week ON weekly_tam(week_num, week);
+CREATE INDEX IF NOT EXISTS idx_tam_month ON weekly_tam(month_num, month);
+CREATE INDEX IF NOT EXISTS idx_tam_category ON weekly_tam(category);
 """
 
 

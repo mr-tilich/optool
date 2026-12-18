@@ -195,7 +195,7 @@ def test_version_and_semver_comparison(client: TestClient) -> None:
     resp = client.get("/api/version")
     assert resp.status_code == 200
     body = resp.json()
-    assert body["version"] == APP_VERSION == "0.0.1"
+    assert body["version"] == APP_VERSION
     assert body["repo"] == "mr-tilich/optool"
 
     assert parse_version("v0.0.2") == (0, 0, 2)
@@ -203,6 +203,93 @@ def test_version_and_semver_comparison(client: TestClient) -> None:
     assert is_newer_version("0.1.0", "0.0.1") is True
     assert is_newer_version("v0.0.1", "0.0.1") is False
     assert is_newer_version("0.0.0", "0.0.1") is False
+
+
+def test_weekly_tam_crud_filtering_export_and_persistence(client: TestClient) -> None:
+    # 1. Batch upsert Weekly TAM entries (overall ALL + specific categories)
+    r_save = client.post(
+        "/api/tam",
+        json={
+            "items": [
+                {"week": "W01", "month": "Jan", "category": "ALL", "tam_qty": 300, "notes": "Jan W1 total"},
+                {"week": "W02", "month": "Jan", "category": "LCD", "tam_qty": 250, "notes": "LCD market"},
+                {"week": "W02", "month": "Jan", "category": "MB", "tam_qty": 120, "notes": "MB market"},
+                {"week": "w4", "month": "Feb", "category": "VGA", "tam_qty": 80, "notes": "Future week"},
+            ]
+        },
+    )
+    assert r_save.status_code == 200
+    assert r_save.json()["count"] == 4
+
+    # 2. Upsert same (week, category) updates in place without duplicating
+    r_upd = client.post(
+        "/api/tam",
+        json={"week": "W02", "month": "Jan", "category": "LCD", "tam_qty": 400, "notes": "Updated LCD TAM"},
+    )
+    assert r_upd.status_code == 200
+    assert r_upd.json()["saved"][0]["tam_qty"] == 400.0
+
+    # 3. Verify all rows & totals + market share math
+    all_tam = client.get("/api/tam").json()
+    assert all_tam["totals"]["row_count"] == 4
+    assert all_tam["totals"]["total_tam"] == pytest.approx(900.0)
+    assert all_tam["totals"]["asus_qty"] > 0
+    assert all_tam["totals"]["gap"] == pytest.approx(
+        all_tam["totals"]["total_tam"] - all_tam["totals"]["asus_qty"], abs=0.01
+    )
+    expected_share = round(all_tam["totals"]["asus_qty"] / 900.0 * 100, 1)
+    assert all_tam["totals"]["market_share_pct"] == expected_share
+
+    # Confirm W04 normalized and appears in filter options
+    filters = client.get("/api/filters").json()
+    assert "W04" in filters["weeks"]
+    assert "Feb" in filters["months"]
+
+    # 4. Multi-select filtering by Week + Category + Disty (including distys alias)
+    filtered = client.get(
+        "/api/tam",
+        params={"weeks": "W02", "categories": "LCD,MB", "distys": "ECI"},
+    ).json()
+    assert filtered["totals"]["row_count"] == 2
+    assert filtered["totals"]["total_tam"] == pytest.approx(520.0)
+    assert {r["category"] for r in filtered["items"]} == {"LCD", "MB"}
+    # Compare ECI-only vs all disties on W02 LCD+MB
+    filtered_all = client.get(
+        "/api/tam",
+        params={"weeks": "W02", "categories": "LCD,MB"},
+    ).json()
+    assert filtered["totals"]["asus_qty"] <= filtered_all["totals"]["asus_qty"]
+
+    # 5. TAM persists untouched when replacing the Excel snapshot
+    raw_bytes = DEFAULT_SEED_FILE.read_bytes()
+    imp = client.post(
+        "/api/import",
+        data={"mode": "replace"},
+        files={"file": ("next_week.xlsx", raw_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert imp.status_code == 200
+    after_replace = client.get("/api/tam").json()
+    assert after_replace["totals"]["row_count"] == 4
+    assert after_replace["totals"]["total_tam"] == pytest.approx(900.0)
+
+    # 6. Export CSV & Excel
+    csv_resp = client.get("/api/tam/export", params={"format": "csv", "weeks": "W02"})
+    assert csv_resp.status_code == 200
+    assert "text/csv" in csv_resp.headers["content-type"]
+    csv_lines = csv_resp.text.strip().splitlines()
+    assert len(csv_lines) == 4  # header + TOTAL + 2 W02 rows
+
+    xlsx_resp = client.get("/api/tam/export", params={"format": "xlsx", "weeks": "W02"})
+    assert xlsx_resp.status_code == 200
+    wb = load_workbook(io.BytesIO(xlsx_resp.content))
+    assert wb.sheetnames == ["Weekly TAM Analysis"]
+    assert wb["Weekly TAM Analysis"].max_row == 4
+
+    # 7. Delete one entry
+    w04_id = next(r["id"] for r in after_replace["items"] if r["week"] == "W04")
+    del_resp = client.delete(f"/api/tam/{w04_id}")
+    assert del_resp.status_code == 200
+    assert client.get("/api/tam").json()["totals"]["row_count"] == 3
 
 
 def test_empty_database_startup_works_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

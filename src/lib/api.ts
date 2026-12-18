@@ -9,6 +9,8 @@ import type {
   ModelRow,
   RecordsResponse,
   SalesFilters,
+  TamEntryInput,
+  TamResponse,
   WorkbenchGroupBy,
   WorkbenchResponse,
 } from '../types/sales';
@@ -157,6 +159,48 @@ export const api = {
 
   exportUrl: (format: 'csv' | 'xlsx', filters: SalesFilters) =>
     `${getApiBase()}/api/export/${format}${buildFilterParams(filters)}`,
+
+  getTam: (filters: SalesFilters) =>
+    fetchJson<TamResponse>(`/api/tam${buildFilterParams(filters)}`),
+
+  saveTam: async (entry: TamEntryInput | { items: TamEntryInput[] }) => {
+    const res = await fetch(`${getApiBase()}/api/tam`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(entry),
+    });
+    if (!res.ok) {
+      let msg = `Save TAM failed (${res.status})`;
+      try {
+        const err = await res.json();
+        if (err?.detail) msg = String(err.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return res.json() as Promise<{ saved: unknown[]; count: number }>;
+  },
+
+  deleteTam: async (tamId: number) => {
+    const res = await fetch(`${getApiBase()}/api/tam/${tamId}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      let msg = `Delete failed (${res.status})`;
+      try {
+        const err = await res.json();
+        if (err?.detail) msg = String(err.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return res.json() as Promise<{ deleted: boolean; id: number }>;
+  },
+
+  exportTamUrl: (format: 'csv' | 'xlsx', filters: SalesFilters) =>
+    `${getApiBase()}/api/tam/export${buildFilterParams(filters, { format })}`,
 
   getVersion: () =>
     fetchJson<{ version: string; repo: string; db_path: string }>('/api/version'),
