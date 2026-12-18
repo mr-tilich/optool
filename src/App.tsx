@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpCircle,
+  Database,
   Download,
   FileSpreadsheet,
   RefreshCw,
@@ -22,6 +23,7 @@ import {
   type DashboardData,
   type FilterOptions,
   type SalesFilters,
+  type StorageInfo,
   type WorkbenchGroupBy,
   type WorkbenchResponse,
 } from './types/sales';
@@ -43,6 +45,7 @@ export default function App() {
   const [sumByModel, setSumByModel] = useState(false);
 
   const [filterOptions, setFilterOptions] = useState<FilterOptions | null>(null);
+  const [storageInfo, setStorageInfo] = useState<StorageInfo | null>(null);
   const [workbenchData, setWorkbenchData] = useState<WorkbenchResponse | null>(null);
   const [dashboardData, setDashboardData] = useState<DashboardData | null>(null);
   const [loading, setLoading] = useState(true);
@@ -50,7 +53,7 @@ export default function App() {
 
   const [importOpen, setImportOpen] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
-  const [appVersion, setAppVersion] = useState('0.0.2');
+  const [appVersion, setAppVersion] = useState('0.0.3');
   const [updateInfo, setUpdateInfo] = useState<UpdateCheckInfo | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -90,8 +93,9 @@ export default function App() {
 
   const loadMetadata = useCallback(async () => {
     try {
-      const opts = await api.getFilters();
+      const [opts, stor] = await Promise.all([api.getFilters(), api.getStorage()]);
       setFilterOptions(opts);
+      setStorageInfo(stor);
       setApiError(null);
     } catch (err) {
       setApiError(
@@ -235,16 +239,32 @@ export default function App() {
         <section className="shrink-0">
           <div className="mb-1 flex items-center justify-between gap-2">
             <h1 className="text-xs font-bold text-slate-800">1. Setup &amp; Processing</h1>
-            <div className="flex items-center gap-2.5">
-              {filterOptions?.last_import ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {storageInfo?.last_file_name || filterOptions?.last_import ? (
                 <span className="text-[11px] text-slate-500 tabular-nums">
-                  Active File: <strong className="font-semibold text-slate-700">{filterOptions.last_import.filename}</strong>
+                  Remembered File:{' '}
+                  <strong className="font-semibold text-slate-700">
+                    {storageInfo?.last_file_name || filterOptions?.last_import?.filename}
+                  </strong>
                   {' · '}
-                  {formatNumber(filterOptions.total_rows)} rows ({filterOptions.weeks.join(', ')})
+                  {formatNumber(filterOptions?.total_rows ?? storageInfo?.sales_count ?? 0)} rows
+                  {(storageInfo?.tam_count ?? filterOptions?.tam_count ?? 0) > 0 && (
+                    <> · {formatNumber(storageInfo?.tam_count ?? filterOptions?.tam_count ?? 0)} TAM</>
+                  )}
+                  {filterOptions?.weeks?.length ? ` (${filterOptions.weeks.join(', ')})` : ''}
                 </span>
               ) : (
                 <span className="text-[11px] text-slate-400">No Excel file loaded yet</span>
               )}
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition cursor-pointer"
+                title={storageInfo ? `Local SQLite DB: ${storageInfo.db_path}` : 'Local SQLite Database'}
+              >
+                <Database className="h-3 w-3 text-emerald-600" />
+                Local DB
+              </button>
               <button
                 type="button"
                 onClick={() => setUpdateOpen(true)}
@@ -556,6 +576,7 @@ export default function App() {
           <TamView
             filters={debouncedFilters}
             filterOptions={filterOptions}
+            storageInfo={storageInfo}
             refreshKey={refreshKey}
             onDataChanged={handleRefresh}
           />

@@ -32,13 +32,39 @@ export interface ImportRecord {
   id: number;
   filename: string;
   sheet_name: string;
-  mode: 'replace' | 'append';
+  mode: 'merge' | 'replace' | 'append';
   row_count: number;
   skipped_count: number;
+  duplicate_count?: number;
   total_qty: number;
   total_revenue: number;
   weeks_covered: string;
+  file_path?: string;
   imported_at: string;
+}
+
+export interface ImportResponse {
+  import: ImportRecord;
+  added_count: number;
+  duplicate_count: number;
+  skipped_count: number;
+  parsed_count: number;
+  warnings: string[];
+  total_db_rows: number;
+}
+
+export interface StorageInfo {
+  db_path: string;
+  db_dir: string;
+  db_size_bytes: number;
+  sales_count: number;
+  tam_count: number;
+  import_count: number;
+  last_file_name: string;
+  last_sheet_name: string;
+  last_import_mode: string;
+  last_import_weeks: string;
+  last_import_at: string;
 }
 
 export interface FilterOptions {
@@ -49,6 +75,7 @@ export interface FilterOptions {
   chipsets: string[];
   chip_brands: string[];
   total_rows: number;
+  tam_count?: number;
   date_min: string | null;
   date_max: string | null;
   last_import: ImportRecord | null;

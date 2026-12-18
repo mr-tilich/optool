@@ -5,10 +5,12 @@ import type {
   DealerRow,
   FilterOptions,
   ImportRecord,
+  ImportResponse,
   ModelDetail,
   ModelRow,
   RecordsResponse,
   SalesFilters,
+  StorageInfo,
   TamEntryInput,
   TamResponse,
   WorkbenchGroupBy,
@@ -128,7 +130,7 @@ export const api = {
 
   importExcel: async (
     file: File,
-    mode: 'replace' | 'append' = 'replace',
+    mode: 'merge' | 'replace' = 'merge',
     sheetName = 'All Disti',
   ) => {
     const form = new FormData();
@@ -150,11 +152,41 @@ export const api = {
       }
       throw new Error(msg);
     }
-    return res.json() as Promise<{
-      import: ImportRecord;
-      warnings: string[];
-      total_db_rows: number;
-    }>;
+    return res.json() as Promise<ImportResponse>;
+  },
+
+  getStorage: () => fetchJson<StorageInfo>('/api/storage'),
+
+  openDataFolder: async () => {
+    const res = await fetch(`${getApiBase()}/api/storage/open-folder`, {
+      method: 'POST',
+    });
+    if (!res.ok) {
+      throw new Error(`Could not open folder (${res.status})`);
+    }
+    return res.json() as Promise<{ opened: boolean; db_dir: string; db_path: string }>;
+  },
+
+  backupDbUrl: () => `${getApiBase()}/api/storage/backup`,
+
+  restoreDb: async (file: File) => {
+    const form = new FormData();
+    form.append('file', file);
+    const res = await fetch(`${getApiBase()}/api/storage/restore`, {
+      method: 'POST',
+      body: form,
+    });
+    if (!res.ok) {
+      let msg = `Restore failed (${res.status})`;
+      try {
+        const err = await res.json();
+        if (err?.detail) msg = String(err.detail);
+      } catch {
+        // ignore
+      }
+      throw new Error(msg);
+    }
+    return res.json() as Promise<{ restored: boolean; storage: StorageInfo }>;
   },
 
   exportUrl: (format: 'csv' | 'xlsx', filters: SalesFilters) =>

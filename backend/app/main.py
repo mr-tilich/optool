@@ -3,6 +3,9 @@ from __future__ import annotations
 import csv
 import io
 import os
+import sqlite3
+import subprocess
+import tempfile
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +34,7 @@ from .queries import (
     get_model_detail,
     get_models,
     get_records,
+    get_storage_info,
     get_tam_analysis,
     get_workbench,
     import_parsed_rows,
@@ -413,11 +417,15 @@ def api_imports() -> dict[str, Any]:
 @app.post("/api/import")
 async def api_import(
     file: UploadFile = File(...),
-    mode: str = Form(default="replace"),
+    mode: str = Form(default="merge"),
     sheet_name: str = Form(default="All Disti"),
+    file_path: str = Form(default=""),
 ) -> dict[str, Any]:
-    if mode not in ("replace", "append"):
-        raise HTTPException(status_code=400, detail="Mode must be 'replace' or 'append'.")
+    if mode not in ("merge", "replace", "append"):
+        raise HTTPException(
+            status_code=400,
+            detail="Mode must be 'merge', 'replace', or 'append'.",
+        )
 
     filename = file.filename or "upload.xlsx"
     if not filename.lower().endswith((".xlsx", ".xlsm")):
@@ -444,9 +452,142 @@ async def api_import(
         )
 
     with db_session() as conn:
-        result = import_parsed_rows(conn, filename, parsed, mode=mode)
+        result = import_parsed_rows(
+            conn,
+            filename,
+            parsed,
+            mode=mode,
+            file_path=file_path.strip(),
+        )
 
     return result
+
+
+@app.get("/api/storage")
+def api_storage() -> dict[str, Any]:
+    db_path = get_db_path()
+    with db_session(db_path) as conn:
+        return get_storage_info(conn, db_path)
+
+
+@app.post("/api/storage/open-folder")
+def api_storage_open_folder() -> dict[str, Any]:
+    db_path = get_db_path()
+    folder = db_path.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        if db_path.exists():
+            subprocess.Popen(["explorer", f"/select,{db_path}"])
+        else:
+            os.startfile(str(folder))  # type: ignore[attr-defined]
+    return {"opened": True, "db_dir": str(folder), "db_path": str(db_path)}
+
+
+@app.get("/api/storage/backup")
+def api_storage_backup() -> StreamingResponse:
+    db_path = get_db_path()
+    init_db(db_path)
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix="asus_op_backup_", suffix=".db")
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    try:
+        src = sqlite3.connect(str(db_path))
+        dst = sqlite3.connect(str(tmp_path))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        data = tmp_path.read_bytes()
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    filename = f"asus_op_backup_{stamp}.db"
+    return StreamingResponse(
+        iter([data]),
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/storage/restore")
+async def api_storage_restore(file: UploadFile = File(...)) -> dict[str, Any]:
+    content = await file.read()
+    if not content or len(content) < 100 or not content.startswith(b"SQLite format 3\x00"):
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a valid SQLite database backup (.db) file.",
+        )
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix="asus_op_restore_", suffix=".db")
+    os.close(tmp_fd)
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.write_bytes(content)
+
+        # Validate SQLite integrity & expected ASUS OP schema
+        check_conn = sqlite3.connect(str(tmp_path))
+        try:
+            integrity = check_conn.execute("PRAGMA integrity_check;").fetchone()
+            if not integrity or str(integrity[0]).lower() != "ok":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Uploaded database failed SQLite integrity check.",
+                )
+            tables = {
+                r[0]
+                for r in check_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if not ({"sales_records", "weekly_tam"} & tables):
+                raise HTTPException(
+                    status_code=400,
+                    detail="This .db file does not look like an ASUS OP System backup.",
+                )
+        finally:
+            check_conn.close()
+
+        db_path = get_db_path()
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        # Save safety backup of current database before restoring
+        if db_path.exists():
+            safety_path = db_path.with_suffix(".pre_restore.bak")
+            cur_src = sqlite3.connect(str(db_path))
+            cur_bak = sqlite3.connect(str(safety_path))
+            try:
+                cur_src.backup(cur_bak)
+            finally:
+                cur_bak.close()
+                cur_src.close()
+
+        # Restore cleanly into active DB via SQLite online backup API
+        src_conn = sqlite3.connect(str(tmp_path))
+        dst_conn = sqlite3.connect(str(db_path))
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
+
+        # Ensure restored backup is upgraded to latest schema (handles v0.0.1/v0.0.2 backups!)
+        init_db(db_path)
+
+        with db_session(db_path) as conn:
+            storage = get_storage_info(conn, db_path)
+        return {"restored": True, "storage": storage}
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 EXPORT_COLUMNS = [

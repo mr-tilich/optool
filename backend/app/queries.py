@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
+from .database import build_row_base_key, compute_row_fingerprint
 from .excel_parser import ParseResult, _parse_month_num, _parse_week_num
 
 
@@ -95,82 +97,199 @@ def _build_where(filters: FilterParams) -> tuple[str, list[Any]]:
     return where_sql, params
 
 
+def set_app_settings(conn: sqlite3.Connection, values: dict[str, str]) -> None:
+    if not values:
+        return
+    conn.executemany(
+        """
+        INSERT INTO app_settings (key, value, updated_at)
+        VALUES (?, ?, datetime('now'))
+        ON CONFLICT(key) DO UPDATE SET
+            value = excluded.value,
+            updated_at = datetime('now')
+        """,
+        [(k, str(v)) for k, v in values.items()],
+    )
+
+
+def get_app_settings(conn: sqlite3.Connection) -> dict[str, str]:
+    rows = conn.execute("SELECT key, value FROM app_settings").fetchall()
+    return {r["key"]: r["value"] for r in rows}
+
+
 def import_parsed_rows(
     conn: sqlite3.Connection,
     filename: str,
     result: ParseResult,
-    mode: str = "replace",
+    mode: str = "merge",
+    file_path: str = "",
 ) -> dict[str, Any]:
-    if mode not in ("replace", "append"):
-        raise ValueError("mode must be 'replace' or 'append'")
+    if mode not in ("merge", "replace", "append"):
+        raise ValueError("mode must be 'merge', 'replace', or 'append'")
 
-    if mode == "replace":
+    # Treat legacy 'append' as smart duplicate-proof 'merge'
+    effective_mode = "merge" if mode == "append" else mode
+
+    if effective_mode == "replace":
         conn.execute("DELETE FROM sales_records")
+        existing_fps: set[str] = set()
+    else:
+        existing_fps = {
+            r[0]
+            for r in conn.execute(
+                "SELECT row_fingerprint FROM sales_records WHERE row_fingerprint != ''"
+            ).fetchall()
+        }
 
+    batch_occ: dict[str, int] = {}
+    to_insert: list[tuple[Any, str]] = []
+    duplicate_count = 0
+
+    for r in result.rows:
+        base_key = build_row_base_key(
+            week=r.week,
+            disty=r.disty,
+            month=r.month,
+            invoice_date=r.invoice_date,
+            invoice_no=r.invoice_no,
+            dealer_name=r.dealer_name,
+            model_name=r.model_name,
+            category=r.category,
+            quantity=r.quantity,
+            unit_price=r.unit_price,
+            revenue=r.revenue,
+        )
+        occ = batch_occ.get(base_key, 0)
+        batch_occ[base_key] = occ + 1
+        fp = compute_row_fingerprint(base_key, occ)
+        if fp in existing_fps:
+            duplicate_count += 1
+            continue
+        existing_fps.add(fp)
+        to_insert.append((r, fp))
+
+    added_count = len(to_insert)
+    added_qty = round(sum(r.quantity for r, _ in to_insert), 4)
+    added_rev = round(sum(r.revenue for r, _ in to_insert), 2)
     weeks_str = ", ".join(result.weeks_covered)
+
     cur = conn.execute(
         """
         INSERT INTO imports (
             filename, sheet_name, mode, row_count, skipped_count,
-            total_qty, total_revenue, weeks_covered
+            duplicate_count, total_qty, total_revenue, weeks_covered, file_path
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             filename,
             result.sheet_name,
-            mode,
-            len(result.rows),
+            effective_mode,
+            added_count,
             result.skipped_count,
-            result.total_qty,
-            result.total_revenue,
+            duplicate_count,
+            added_qty,
+            added_rev,
             weeks_str,
+            file_path,
         ),
     )
     import_id = cur.lastrowid
 
-    conn.executemany(
-        """
-        INSERT INTO sales_records (
-            import_id, week, week_num, disty, month, month_num,
-            invoice_date, invoice_no, dealer_raw, dealer_name,
-            model_raw, model_name, category, quantity, unit_price,
-            revenue, chipset, chip_brand, city, region
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        [
-            (
-                import_id,
-                r.week,
-                r.week_num,
-                r.disty,
-                r.month,
-                r.month_num,
-                r.invoice_date,
-                r.invoice_no,
-                r.dealer_raw,
-                r.dealer_name,
-                r.model_raw,
-                r.model_name,
-                r.category,
-                r.quantity,
-                r.unit_price,
-                r.revenue,
-                r.chipset,
-                r.chip_brand,
-                r.city,
-                r.region,
-            )
-            for r in result.rows
-        ],
-    )
+    if to_insert:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO sales_records (
+                import_id, week, week_num, disty, month, month_num,
+                invoice_date, invoice_no, dealer_raw, dealer_name,
+                model_raw, model_name, category, quantity, unit_price,
+                revenue, chipset, chip_brand, city, region, row_fingerprint
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    import_id,
+                    r.week,
+                    r.week_num,
+                    r.disty,
+                    r.month,
+                    r.month_num,
+                    r.invoice_date,
+                    r.invoice_no,
+                    r.dealer_raw,
+                    r.dealer_name,
+                    r.model_raw,
+                    r.model_name,
+                    r.category,
+                    r.quantity,
+                    r.unit_price,
+                    r.revenue,
+                    r.chipset,
+                    r.chip_brand,
+                    r.city,
+                    r.region,
+                    fp,
+                )
+                for r, fp in to_insert
+            ],
+        )
 
     total_db_rows = conn.execute("SELECT COUNT(*) FROM sales_records").fetchone()[0]
     row = conn.execute("SELECT * FROM imports WHERE id = ?", (import_id,)).fetchone()
+
+    set_app_settings(
+        conn,
+        {
+            "last_file_name": filename,
+            "last_sheet_name": result.sheet_name,
+            "last_import_mode": effective_mode,
+            "last_import_weeks": weeks_str,
+            "last_import_at": row["imported_at"] if row else "",
+        },
+    )
+
     return {
         "import": dict(row),
+        "added_count": added_count,
+        "duplicate_count": duplicate_count,
+        "skipped_count": result.skipped_count,
+        "parsed_count": len(result.rows),
         "warnings": result.warnings,
         "total_db_rows": total_db_rows,
+    }
+
+
+def get_storage_info(conn: sqlite3.Connection, db_path: Path) -> dict[str, Any]:
+    sales_count = conn.execute("SELECT COUNT(*) FROM sales_records").fetchone()[0]
+    tam_count = conn.execute("SELECT COUNT(*) FROM weekly_tam").fetchone()[0]
+    import_count = conn.execute("SELECT COUNT(*) FROM imports").fetchone()[0]
+    settings = get_app_settings(conn)
+    latest_imp = conn.execute("SELECT * FROM imports ORDER BY id DESC LIMIT 1").fetchone()
+
+    db_size = 0
+    if db_path.exists():
+        db_size += db_path.stat().st_size
+    wal_path = Path(f"{db_path}-wal")
+    if wal_path.exists():
+        db_size += wal_path.stat().st_size
+
+    return {
+        "db_path": str(db_path),
+        "db_dir": str(db_path.parent),
+        "db_size_bytes": db_size,
+        "sales_count": sales_count,
+        "tam_count": tam_count,
+        "import_count": import_count,
+        "last_file_name": settings.get("last_file_name")
+        or (latest_imp["filename"] if latest_imp else ""),
+        "last_sheet_name": settings.get("last_sheet_name")
+        or (latest_imp["sheet_name"] if latest_imp else "All Disti"),
+        "last_import_mode": settings.get("last_import_mode")
+        or (latest_imp["mode"] if latest_imp else "merge"),
+        "last_import_weeks": settings.get("last_import_weeks")
+        or (latest_imp["weeks_covered"] if latest_imp else ""),
+        "last_import_at": settings.get("last_import_at")
+        or (latest_imp["imported_at"] if latest_imp else ""),
     }
 
 
@@ -253,6 +372,7 @@ def get_filter_options(conn: sqlite3.Connection) -> dict[str, Any]:
     last_import_row = conn.execute(
         "SELECT * FROM imports ORDER BY id DESC LIMIT 1"
     ).fetchone()
+    tam_count = conn.execute("SELECT COUNT(*) FROM weekly_tam").fetchone()[0]
 
     return {
         "weeks": weeks,
@@ -262,6 +382,7 @@ def get_filter_options(conn: sqlite3.Connection) -> dict[str, Any]:
         "chipsets": chipsets,
         "chip_brands": chip_brands,
         "total_rows": bounds["total_rows"] if bounds else 0,
+        "tam_count": tam_count,
         "date_min": bounds["date_min"] if bounds else None,
         "date_max": bounds["date_max"] if bounds else None,
         "last_import": dict(last_import_row) if last_import_row else None,

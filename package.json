@@ -1,7 +1,7 @@
 {
   "name": "asus-op-system",
   "private": true,
-  "version": "0.0.2",
+  "version": "0.0.3",
   "type": "module",
   "description": "ASUS OP System \u2014 Weekly Distributor Sales Analytics (Tauri + React + Python/SQLite)",
   "scripts": {

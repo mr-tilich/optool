@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import io
+import sqlite3
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 
 from app.database import DEFAULT_SEED_FILE, init_db
 from app.excel_parser import parse_excel_workbook
@@ -125,29 +126,242 @@ def test_records_search_and_exports(client: TestClient) -> None:
     assert wb["Filtered Sales"].max_row == 40  # header + 39 W01 rows
 
 
-def test_import_replace_and_append(client: TestClient) -> None:
+def _make_excel_bytes(rows: list[list[object]]) -> bytes:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "All Disti"
+    ws.append([
+        "Week", "Disty", "Month", "Invoice Date", "Invoice No.",
+        "Dealer Name", "Dealer Name 1", "Model Name", "Model Name 2",
+        "Description", "Quantity", "Unit Price", "Revenue", "Chipset", "Chip Brand",
+    ])
+    for r in rows:
+        ws.append(r)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_import_smart_merge_dedup_and_replace(client: TestClient) -> None:
     raw_bytes = DEFAULT_SEED_FILE.read_bytes()
 
-    # Replace mode keeps exactly 215 rows
+    # Default mode is 'merge': re-uploading the exact same file adds 0 rows and skips all 215 duplicates
+    r_dup = client.post(
+        "/api/import",
+        files={"file": ("same_file_again.xlsx", raw_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+    )
+    assert r_dup.status_code == 200
+    body_dup = r_dup.json()
+    assert body_dup["added_count"] == 0
+    assert body_dup["duplicate_count"] == 215
+    assert body_dup["total_db_rows"] == 215
+
+    # Replace mode replaces sales cleanly with 215 rows
     r1 = client.post(
         "/api/import",
         data={"mode": "replace"},
         files={"file": ("weekly_snapshot.xlsx", raw_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
     )
     assert r1.status_code == 200
+    assert r1.json()["added_count"] == 215
+    assert r1.json()["duplicate_count"] == 0
     assert r1.json()["total_db_rows"] == 215
 
-    # Append mode doubles to 430 rows
-    r2 = client.post(
-        "/api/import",
-        data={"mode": "append"},
-        files={"file": ("weekly_delta.xlsx", raw_bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
-    )
-    assert r2.status_code == 200
-    assert r2.json()["total_db_rows"] == 430
+    # Verify remembered last file in storage
+    st = client.get("/api/storage").json()
+    assert st["last_file_name"] == "weekly_snapshot.xlsx"
+    assert st["last_sheet_name"] == "All Disti"
+    assert st["sales_count"] == 215
 
     imports = client.get("/api/imports").json()["items"]
     assert len(imports) >= 3
+
+
+def test_overlapping_weekly_upload_and_legitimate_duplicate_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "merge_test.db"
+    monkeypatch.setenv("ASUS_OP_DB_PATH", str(db_path))
+    monkeypatch.setenv("ASUS_OP_SKIP_SEED", "1")
+    init_db(db_path)
+
+    # Week 1 file contains 2 legitimate identical invoice lines + 1 unique line (total 3 rows)
+    row_a = ["W01", "ECI", "Jan", "2026-01-05", "INV-100", "Alpha Co", "Alpha Co", "PA278QGV", "PA278QGV", "LCD", 2, 270, 540, "", ""]
+    row_b = ["W01", "IT", "Jan", "2026-01-06", "INV-101", "Beta Co", "Beta Co", "B850 MAX", "B850 MAX", "MB", 1, 195, 195, "", ""]
+    row_w2 = ["W02", "ECI", "Jan", "2026-01-12", "INV-200", "Gamma Co", "Gamma Co", "RTX5060", "RTX5060", "VGA", 3, 350, 1050, "5060 8G", "NVIDIA"]
+
+    file_w1 = _make_excel_bytes([row_a, row_a, row_b])
+    file_w1_w2 = _make_excel_bytes([row_a, row_a, row_b, row_w2])
+
+    with TestClient(app) as tc:
+        # 1. First upload preserves BOTH legitimate identical lines (row_a x2) + row_b = 3 rows
+        r1 = tc.post(
+            "/api/import",
+            data={"mode": "merge"},
+            files={"file": ("w01.xlsx", file_w1, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert r1.status_code == 200
+        assert r1.json()["added_count"] == 3
+        assert r1.json()["duplicate_count"] == 0
+        assert r1.json()["total_db_rows"] == 3
+
+        # 2. Re-uploading W01 adds 0 and skips all 3
+        r2 = tc.post(
+            "/api/import",
+            data={"mode": "merge"},
+            files={"file": ("w01.xlsx", file_w1, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert r2.status_code == 200
+        assert r2.json()["added_count"] == 0
+        assert r2.json()["duplicate_count"] == 3
+        assert r2.json()["total_db_rows"] == 3
+
+        # 3. Uploading cumulative W01+W02 adds ONLY the 1 new W02 row and skips the 3 W01 rows
+        r3 = tc.post(
+            "/api/import",
+            data={"mode": "merge"},
+            files={"file": ("w01_w02.xlsx", file_w1_w2, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert r3.status_code == 200
+        assert r3.json()["added_count"] == 1
+        assert r3.json()["duplicate_count"] == 3
+        assert r3.json()["total_db_rows"] == 4
+
+
+def test_legacy_v002_schema_auto_migration_preserves_sales_and_tam(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "legacy_v002.db"
+    # Build an authentic v0.0.2 database (old CHECK constraint, no row_fingerprint, no app_settings)
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(
+        """
+        CREATE TABLE imports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            filename TEXT NOT NULL,
+            sheet_name TEXT NOT NULL,
+            mode TEXT NOT NULL CHECK(mode IN ('replace', 'append')),
+            row_count INTEGER NOT NULL DEFAULT 0,
+            skipped_count INTEGER NOT NULL DEFAULT 0,
+            total_qty REAL NOT NULL DEFAULT 0,
+            total_revenue REAL NOT NULL DEFAULT 0,
+            weeks_covered TEXT NOT NULL DEFAULT '',
+            imported_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE sales_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            import_id INTEGER NOT NULL,
+            week TEXT NOT NULL DEFAULT '',
+            week_num INTEGER NOT NULL DEFAULT 999,
+            disty TEXT NOT NULL DEFAULT '',
+            month TEXT NOT NULL DEFAULT '',
+            month_num INTEGER NOT NULL DEFAULT 99,
+            invoice_date TEXT NOT NULL DEFAULT '',
+            invoice_no TEXT NOT NULL DEFAULT '',
+            dealer_raw TEXT NOT NULL DEFAULT '',
+            dealer_name TEXT NOT NULL DEFAULT '',
+            model_raw TEXT NOT NULL DEFAULT '',
+            model_name TEXT NOT NULL DEFAULT '',
+            category TEXT NOT NULL DEFAULT '',
+            quantity REAL NOT NULL DEFAULT 0,
+            unit_price REAL NOT NULL DEFAULT 0,
+            revenue REAL NOT NULL DEFAULT 0,
+            chipset TEXT NOT NULL DEFAULT '',
+            chip_brand TEXT NOT NULL DEFAULT '',
+            city TEXT NOT NULL DEFAULT '',
+            region TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY (import_id) REFERENCES imports(id) ON DELETE CASCADE
+        );
+        CREATE TABLE weekly_tam (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            week TEXT NOT NULL,
+            week_num INTEGER NOT NULL DEFAULT 999,
+            month TEXT NOT NULL DEFAULT '',
+            month_num INTEGER NOT NULL DEFAULT 99,
+            category TEXT NOT NULL DEFAULT 'ALL',
+            tam_qty REAL NOT NULL DEFAULT 0,
+            notes TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(week, category)
+        );
+        INSERT INTO imports (filename, sheet_name, mode, row_count, total_qty, total_revenue, weeks_covered)
+        VALUES ('old_v002.xlsx', 'All Disti', 'replace', 1, 5, 1000, 'W01');
+        INSERT INTO sales_records (import_id, week, week_num, disty, month, month_num, invoice_date, invoice_no, dealer_raw, dealer_name, model_raw, model_name, category, quantity, unit_price, revenue)
+        VALUES (1, 'W01', 1, 'ECI', 'Jan', 1, '2026-01-05', 'INV-1', 'Legacy Dealer', 'Legacy Dealer', 'PA278QGV', 'PA278QGV', 'LCD', 5, 200, 1000);
+        INSERT INTO weekly_tam (week, week_num, month, month_num, category, tam_qty, notes)
+        VALUES ('W01', 1, 'Jan', 1, 'LCD', 50, 'Saved in v0.0.2');
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    monkeypatch.setenv("ASUS_OP_DB_PATH", str(db_path))
+    monkeypatch.setenv("ASUS_OP_SKIP_SEED", "1")
+    init_db(db_path)
+
+    with TestClient(app) as tc:
+        st = tc.get("/api/storage").json()
+        assert st["sales_count"] == 1
+        assert st["tam_count"] == 1
+        assert st["last_file_name"] == "old_v002.xlsx"
+
+        # Now upload an overlapping file containing the migrated row + 1 new row via 'merge'
+        row_old = ["W01", "ECI", "Jan", "2026-01-05", "INV-1", "Legacy Dealer", "Legacy Dealer", "PA278QGV", "PA278QGV", "LCD", 5, 200, 1000, "", ""]
+        row_new = ["W02", "IT", "Jan", "2026-01-12", "INV-2", "New Dealer", "New Dealer", "PA278QGV", "PA278QGV", "LCD", 2, 200, 400, "", ""]
+        resp = tc.post(
+            "/api/import",
+            data={"mode": "merge"},
+            files={"file": ("upgraded_w02.xlsx", _make_excel_bytes([row_old, row_new]), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["added_count"] == 1
+        assert resp.json()["duplicate_count"] == 1
+        assert resp.json()["total_db_rows"] == 2
+
+        # TAM survived untouched
+        tam = tc.get("/api/tam").json()
+        assert tam["totals"]["row_count"] == 1
+        assert tam["items"][0]["notes"] == "Saved in v0.0.2"
+
+
+def test_storage_backup_and_restore(client: TestClient) -> None:
+    # Seed a TAM entry so we prove backup/restore preserves BOTH sales + TAM
+    client.post(
+        "/api/tam",
+        json={"week": "W01", "month": "Jan", "category": "ALL", "tam_qty": 999, "notes": "Backup check"},
+    )
+    st_before = client.get("/api/storage").json()
+    assert st_before["sales_count"] == 215
+    assert st_before["tam_count"] == 1
+    assert st_before["db_size_bytes"] > 0
+
+    # Download SQLite backup
+    bak = client.get("/api/storage/backup")
+    assert bak.status_code == 200
+    assert bak.content.startswith(b"SQLite format 3\x00")
+
+    # Delete TAM entry to mutate active DB
+    tam_id = client.get("/api/tam").json()["items"][0]["id"]
+    client.delete(f"/api/tam/{tam_id}")
+    assert client.get("/api/tam").json()["totals"]["row_count"] == 0
+
+    # Reject invalid non-SQLite file
+    bad = client.post(
+        "/api/storage/restore",
+        files={"file": ("not_a_db.txt", b"hello world", "application/octet-stream")},
+    )
+    assert bad.status_code == 400
+
+    # Restore valid backup and verify both sales & TAM are back
+    restored = client.post(
+        "/api/storage/restore",
+        files={"file": ("backup.db", bak.content, "application/octet-stream")},
+    )
+    assert restored.status_code == 200
+    assert restored.json()["restored"] is True
+    assert restored.json()["storage"]["sales_count"] == 215
+    assert restored.json()["storage"]["tam_count"] == 1
+    assert client.get("/api/tam").json()["items"][0]["notes"] == "Backup check"
 
 
 def test_workbench_grouping_and_inline_filters(client: TestClient) -> None:

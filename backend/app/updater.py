@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-APP_VERSION = "0.0.2"
+APP_VERSION = "0.0.3"
 GITHUB_REPO = os.environ.get("ASUS_OP_GITHUB_REPO", "mr-tilich/optool")
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 

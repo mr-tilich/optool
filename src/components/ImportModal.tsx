@@ -2,15 +2,20 @@ import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Database,
+  Download,
   FileSpreadsheet,
+  FolderOpen,
   History,
   Loader2,
+  RotateCcw,
+  ShieldCheck,
   Upload,
   X,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { formatCurrencyExact, formatNumber } from '../lib/format';
-import type { ImportRecord } from '../types/sales';
+import type { ImportRecord, ImportResponse, StorageInfo } from '../types/sales';
 
 interface ImportModalProps {
   open: boolean;
@@ -18,30 +23,50 @@ interface ImportModalProps {
   onImported: () => void;
 }
 
+function formatBytes(bytes: number): string {
+  if (!bytes) return '0 KB';
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
 export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
-  const [mode, setMode] = useState<'replace' | 'append'>('replace');
+  const [mode, setMode] = useState<'merge' | 'replace'>('merge');
   const [sheetName, setSheetName] = useState('All Disti');
   const [file, setFile] = useState<File | null>(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [restoring, setRestoring] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<{
-    import: ImportRecord;
-    warnings: string[];
-    total_db_rows: number;
-  } | null>(null);
+  const [infoBanner, setInfoBanner] = useState<string | null>(null);
+  const [result, setResult] = useState<ImportResponse | null>(null);
   const [history, setHistory] = useState<ImportRecord[]>([]);
+  const [storage, setStorage] = useState<StorageInfo | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const restoreInputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    if (!open) return;
-    setError(null);
-    setResult(null);
-    setFile(null);
+  const loadStorageAndHistory = () => {
     api
       .getImports()
       .then((res) => setHistory(res.items))
       .catch(() => {});
+    api
+      .getStorage()
+      .then((s) => {
+        setStorage(s);
+        if (s.last_sheet_name) {
+          setSheetName(s.last_sheet_name);
+        }
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    setInfoBanner(null);
+    setResult(null);
+    setFile(null);
+    loadStorageAndHistory();
   }, [open]);
 
   if (!open) return null;
@@ -53,6 +78,7 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
       return;
     }
     setError(null);
+    setInfoBanner(null);
     setResult(null);
     setFile(f);
   };
@@ -61,14 +87,12 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
     if (!file) return;
     setUploading(true);
     setError(null);
+    setInfoBanner(null);
     try {
       const res = await api.importExcel(file, mode, sheetName.trim() || 'All Disti');
       setResult(res);
       setFile(null);
-      api
-        .getImports()
-        .then((h) => setHistory(h.items))
-        .catch(() => {});
+      loadStorageAndHistory();
       onImported();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Import failed.');
@@ -77,9 +101,40 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
     }
   };
 
+  const handleOpenFolder = async () => {
+    setError(null);
+    try {
+      await api.openDataFolder();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open data folder.');
+    }
+  };
+
+  const handleRestoreFile = async (dbFile: File | undefined) => {
+    if (!dbFile) return;
+    setRestoring(true);
+    setError(null);
+    setInfoBanner(null);
+    setResult(null);
+    try {
+      const res = await api.restoreDb(dbFile);
+      setStorage(res.storage);
+      setInfoBanner(
+        `Restored local database: ${formatNumber(res.storage.sales_count)} sales rows & ${formatNumber(res.storage.tam_count)} Weekly TAM entries.`,
+      );
+      loadStorageAndHistory();
+      onImported();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Database restore failed.');
+    } finally {
+      setRestoring(false);
+      if (restoreInputRef.current) restoreInputRef.current.value = '';
+    }
+  };
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-xl rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
+      <div className="w-full max-w-2xl rounded-2xl border border-slate-200 bg-white shadow-2xl overflow-hidden">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-slate-100 px-6 py-4">
           <div className="flex items-center gap-2.5">
@@ -87,9 +142,11 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
               <FileSpreadsheet className="h-5 w-5" />
             </div>
             <div>
-              <h2 className="text-base font-semibold text-slate-900">Import Weekly Excel Update</h2>
+              <h2 className="text-base font-semibold text-slate-900">
+                Load Weekly Excel &amp; Local SQLite Data
+              </h2>
               <p className="text-xs text-slate-500">
-                Parses the <span className="font-medium text-slate-700">All Disti</span> sheet into your local SQLite database
+                Smart auto-add prevents duplicate rows — both Sales &amp; Weekly TAM stay saved locally
               </p>
             </div>
           </div>
@@ -102,9 +159,32 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
           </button>
         </div>
 
-        <div className="p-6 space-y-5 max-h-[80vh] overflow-y-auto">
+        <div className="p-6 space-y-5 max-h-[82vh] overflow-y-auto">
           {/* Import mode selector */}
           <div className="grid grid-cols-2 gap-3">
+            <button
+              type="button"
+              onClick={() => setMode('merge')}
+              className={`rounded-xl border p-3.5 text-left transition cursor-pointer ${
+                mode === 'merge'
+                  ? 'border-blue-500 bg-blue-50/60 ring-2 ring-blue-500/15'
+                  : 'border-slate-200 hover:border-slate-300'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900">
+                  <ShieldCheck className="h-3.5 w-3.5 text-blue-600" />
+                  Smart Auto-Add (No Duplicates)
+                </span>
+                <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-semibold text-blue-700">
+                  Default
+                </span>
+              </div>
+              <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
+                Automatically adds only new rows and skips already-imported rows — safe for both weekly and cumulative files.
+              </p>
+            </button>
+
             <button
               type="button"
               onClick={() => setMode('replace')}
@@ -115,33 +195,13 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
               }`}
             >
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-900">Replace Snapshot</span>
-                <span className="rounded-full bg-blue-100 px-2 py-0.5 text-[10px] font-semibold text-blue-700">
-                  Default
-                </span>
-              </div>
-              <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
-                Best for cumulative YTD workbooks where each week contains all rows to date.
-              </p>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setMode('append')}
-              className={`rounded-xl border p-3.5 text-left transition cursor-pointer ${
-                mode === 'append'
-                  ? 'border-blue-500 bg-blue-50/60 ring-2 ring-blue-500/15'
-                  : 'border-slate-200 hover:border-slate-300'
-              }`}
-            >
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-slate-900">Append New Rows</span>
+                <span className="text-xs font-semibold text-slate-900">Replace Sales Snapshot</span>
                 <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
-                  Delta
+                  Reset Sales
                 </span>
               </div>
               <p className="mt-1 text-[11px] leading-relaxed text-slate-500">
-                Adds this file&apos;s rows on top of existing weeks without clearing history.
+                Replaces all sales rows with this file only. Your Weekly TAM inputs stay untouched.
               </p>
             </button>
           </div>
@@ -159,7 +219,7 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
               handleFile(e.dataTransfer.files?.[0]);
             }}
             onClick={() => fileInputRef.current?.click()}
-            className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-7 text-center transition cursor-pointer ${
+            className={`flex flex-col items-center justify-center rounded-xl border-2 border-dashed p-6 text-center transition cursor-pointer ${
               dragging
                 ? 'border-blue-500 bg-blue-50/60'
                 : file
@@ -175,7 +235,7 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
               onChange={(e) => handleFile(e.target.files?.[0])}
             />
             <div
-              className={`mb-2.5 flex h-11 w-11 items-center justify-center rounded-full ${
+              className={`mb-2 flex h-10 w-10 items-center justify-center rounded-full ${
                 file ? 'bg-emerald-100 text-emerald-600' : 'bg-white text-slate-500 shadow-xs'
               }`}
             >
@@ -185,7 +245,8 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
               <>
                 <p className="text-sm font-semibold text-slate-900">{file.name}</p>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  {(file.size / 1024).toFixed(1)} KB — Ready to import ({mode})
+                  {(file.size / 1024).toFixed(1)} KB — Ready for{' '}
+                  {mode === 'merge' ? 'Smart Auto-Add (No Duplicates)' : 'Replace Sales Snapshot'}
                 </p>
               </>
             ) : (
@@ -194,24 +255,56 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
                   Drop your weekly <span className="font-semibold text-slate-900">.xlsx</span> file here, or click to browse
                 </p>
                 <p className="mt-1 text-xs text-slate-400">
-                  Reads normalized Dealer Name 1, Model Name 2, Category, Quantity, Revenue &amp; Chipset
+                  {storage?.last_file_name
+                    ? `Remembered last file: ${storage.last_file_name} (${storage.last_sheet_name})`
+                    : 'Reads Dealer Name 1, Model Name 2, Category, Quantity, Revenue & Chipset'}
                 </p>
               </>
             )}
           </div>
 
-          {/* Sheet override */}
-          <div className="flex items-center justify-between gap-4 rounded-xl bg-slate-50 px-3.5 py-2.5">
-            <label htmlFor="sheet-name-input" className="text-xs font-medium text-slate-600">
-              Source Sheet Name
-            </label>
-            <input
-              id="sheet-name-input"
-              type="text"
-              value={sheetName}
-              onChange={(e) => setSheetName(e.target.value)}
-              className="w-44 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 focus:border-blue-500 focus:outline-none"
-            />
+          {/* Sheet override + import buttons */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-slate-50 px-3.5 py-2.5">
+            <div className="flex items-center gap-2.5">
+              <label htmlFor="sheet-name-input" className="text-xs font-medium text-slate-600">
+                Source Sheet Name
+              </label>
+              <input
+                id="sheet-name-input"
+                type="text"
+                value={sheetName}
+                onChange={(e) => setSheetName(e.target.value)}
+                className="w-40 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 focus:border-blue-500 focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                disabled={!file || uploading}
+                onClick={handleUpload}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+              >
+                {uploading ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Importing...
+                  </>
+                ) : (
+                  <>
+                    <Upload className="h-3.5 w-3.5" />
+                    Import Data
+                  </>
+                )}
+              </button>
+            </div>
           </div>
 
           {error && (
@@ -221,56 +314,107 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
             </div>
           )}
 
+          {infoBanner && (
+            <div className="flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-3 text-xs text-emerald-800 font-medium">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" />
+              <span>{infoBanner}</span>
+            </div>
+          )}
+
           {result && (
             <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-800 space-y-1">
               <div className="flex items-center gap-2 font-semibold">
                 <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                Imported {formatNumber(result.import.row_count)} rows from &ldquo;{result.import.filename}&rdquo;
+                {result.added_count > 0
+                  ? `Added ${formatNumber(result.added_count)} new rows from "${result.import.filename}"`
+                  : `No new rows — all ${formatNumber(result.duplicate_count)} rows in "${result.import.filename}" were already imported`}
               </div>
               <p className="text-emerald-700 tabular-nums">
-                Weeks: {result.import.weeks_covered || '—'} · Units: {formatNumber(result.import.total_qty)} · Revenue: {formatCurrencyExact(result.import.total_revenue)} · Total DB rows: {formatNumber(result.total_db_rows)}
+                Duplicates skipped: <strong>{formatNumber(result.duplicate_count)}</strong> · Total rows in local DB:{' '}
+                <strong>{formatNumber(result.total_db_rows)}</strong>
+                {result.added_count > 0 && (
+                  <>
+                    {' '}
+                    · Added Qty: {formatNumber(result.import.total_qty)} · Added Revenue:{' '}
+                    {formatCurrencyExact(result.import.total_revenue)}
+                  </>
+                )}
               </p>
             </div>
           )}
 
-          {/* Action buttons */}
-          <div className="flex items-center justify-end gap-2.5 pt-1">
-            <button
-              type="button"
-              onClick={onClose}
-              className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
-            >
-              Close
-            </button>
-            <button
-              type="button"
-              disabled={!file || uploading}
-              onClick={handleUpload}
-              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
-            >
-              {uploading ? (
-                <>
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  Importing...
-                </>
-              ) : (
-                <>
-                  <Upload className="h-3.5 w-3.5" />
-                  Import Data
-                </>
-              )}
-            </button>
-          </div>
+          {/* Local SQLite Storage Manager */}
+          {storage && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-4 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Database className="h-4 w-4 text-blue-600" />
+                  <span className="text-xs font-bold text-slate-800">
+                    Local SQLite Database (Sales + Weekly TAM)
+                  </span>
+                </div>
+                <span className="text-[11px] font-medium text-slate-500 tabular-nums">
+                  {formatNumber(storage.sales_count)} sales · {formatNumber(storage.tam_count)} TAM ·{' '}
+                  {formatBytes(storage.db_size_bytes)}
+                </span>
+              </div>
+
+              <div className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-mono text-[11px] text-slate-700 break-all select-text">
+                {storage.db_path}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <button
+                  type="button"
+                  onClick={handleOpenFolder}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 transition cursor-pointer"
+                >
+                  <FolderOpen className="h-3.5 w-3.5 text-amber-600" />
+                  Open DB Folder
+                </button>
+
+                <a
+                  href={api.backupDbUrl()}
+                  download
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 transition"
+                >
+                  <Download className="h-3.5 w-3.5 text-emerald-600" />
+                  Backup DB (.db)
+                </a>
+
+                <input
+                  ref={restoreInputRef}
+                  type="file"
+                  accept=".db,.sqlite,.sqlite3"
+                  className="hidden"
+                  onChange={(e) => handleRestoreFile(e.target.files?.[0])}
+                />
+                <button
+                  type="button"
+                  disabled={restoring}
+                  onClick={() => restoreInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 transition cursor-pointer"
+                >
+                  {restoring ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-600" />
+                  ) : (
+                    <RotateCcw className="h-3.5 w-3.5 text-blue-600" />
+                  )}
+                  Restore DB
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Import History */}
           {history.length > 0 && (
-            <div className="border-t border-slate-100 pt-4">
+            <div className="border-t border-slate-100 pt-3.5">
               <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold text-slate-600">
                 <History className="h-3.5 w-3.5" />
                 Recent Imports
               </div>
               <div className="space-y-1.5 max-h-36 overflow-y-auto">
-                {history.slice(0, 6).map((item) => (
+                {history.slice(0, 8).map((item) => (
                   <div
                     key={item.id}
                     className="flex items-center justify-between rounded-lg bg-slate-50 px-3 py-2 text-[11px]"
@@ -281,19 +425,26 @@ export function ImportModal({ open, onClose, onImported }: ImportModalProps) {
                         {item.weeks_covered || item.sheet_name} · {item.imported_at}
                       </p>
                     </div>
-                    <div className="ml-3 shrink-0 text-right tabular-nums">
+                    <div className="ml-3 shrink-0 text-right tabular-nums space-x-1.5">
                       <span
-                        className={`mr-2 inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
-                          item.mode === 'replace'
-                            ? 'bg-blue-100 text-blue-700'
-                            : 'bg-amber-100 text-amber-700'
+                        className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase ${
+                          item.mode === 'merge'
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : item.mode === 'replace'
+                              ? 'bg-blue-100 text-blue-700'
+                              : 'bg-amber-100 text-amber-700'
                         }`}
                       >
-                        {item.mode}
+                        {item.mode === 'merge' ? 'auto-add' : item.mode}
                       </span>
                       <span className="font-semibold text-slate-700">
-                        {formatNumber(item.row_count)} rows
+                        +{formatNumber(item.row_count)}
                       </span>
+                      {(item.duplicate_count ?? 0) > 0 && (
+                        <span className="text-slate-400">
+                          ({formatNumber(item.duplicate_count ?? 0)} dupes skipped)
+                        </span>
+                      )}
                     </div>
                   </div>
                 ))}

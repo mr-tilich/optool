@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  Database,
+  Download,
+  FolderOpen,
   Loader2,
   Pencil,
   Plus,
@@ -17,6 +20,7 @@ import {
 import type {
   FilterOptions,
   SalesFilters,
+  StorageInfo,
   TamItem,
   TamResponse,
 } from '../types/sales';
@@ -24,6 +28,7 @@ import type {
 interface TamViewProps {
   filters: SalesFilters;
   filterOptions: FilterOptions | null;
+  storageInfo: StorageInfo | null;
   refreshKey: number;
   onDataChanged: () => void;
 }
@@ -56,6 +61,7 @@ type SortKey =
 export function TamView({
   filters,
   filterOptions,
+  storageInfo,
   refreshKey,
   onDataChanged,
 }: TamViewProps) {
@@ -371,20 +377,48 @@ export function TamView({
 
       {/* Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="text-xs font-bold text-slate-800">
-          3. Weekly TAM &amp; Market Share{' '}
-          <span className="font-medium text-slate-500">
-            (Saved locally across Excel updates · Filterable by Week, Month, Category &amp; Disty)
-          </span>
-        </h2>
-        <button
-          type="button"
-          onClick={onDataChanged}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 transition cursor-pointer"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 text-blue-600 ${loading ? 'animate-spin' : ''}`} />
-          Refresh
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="text-xs font-bold text-slate-800">
+            3. Weekly TAM &amp; Market Share
+          </h2>
+          {storageInfo && (
+            <span
+              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] text-slate-600 select-text"
+              title={storageInfo.db_path}
+            >
+              <Database className="h-3 w-3 text-blue-600 shrink-0" />
+              <span className="max-w-[360px] truncate font-mono">{storageInfo.db_path}</span>
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => api.openDataFolder().catch(() => {})}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+            title="Open local SQLite database folder"
+          >
+            <FolderOpen className="h-3.5 w-3.5 text-amber-600" />
+            Open DB Folder
+          </button>
+          <a
+            href={api.backupDbUrl()}
+            download
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 transition"
+            title="Download backup copy of sales + Weekly TAM SQLite database"
+          >
+            <Download className="h-3.5 w-3.5 text-emerald-600" />
+            Backup DB
+          </a>
+          <button
+            type="button"
+            onClick={onDataChanged}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 text-blue-600 ${loading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
+        </div>
       </div>
 
       {/* Spreadsheet Grid with Sticky Blue TOTAL Row */}
